@@ -1,6 +1,11 @@
 name: Build portatile
 on:
   workflow_dispatch:
+    inputs:
+      intel_only:
+        description: Genera solo la versione Mac Intel
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 jobs:
@@ -8,13 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            artifact: windows-x64
-          - os: macos-15-intel
-            artifact: macos-intel
-          - os: macos-15
-            artifact: macos-apple-silicon
+        os: ${{ fromJSON(inputs.intel_only && '["macos-15-intel"]' || '["windows-latest","macos-15-intel","macos-15"]') }}
+    env:
+      ARTIFACT: ${{ matrix.os == 'windows-latest' && 'windows-x64' || matrix.os == 'macos-15-intel' && 'macos-intel' || 'macos-apple-silicon' }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,17 +33,27 @@ jobs:
           dist/ManagerRifiuti.app/Contents/MacOS/ManagerRifiuti --smoke-test
           ditto -c -k --sequesterRsrc --keepParent dist/ManagerRifiuti.app ManagerRifiuti.zip
       - name: Prepara custom integration
-        if: matrix.artifact == 'windows-x64'
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p package/custom_components
           cp -R custom_components/manager_rifiuti package/custom_components/
       - uses: actions/upload-artifact@v4
-        if: matrix.artifact == 'windows-x64'
+        if: runner.os == 'Windows'
         with:
           name: HomeAssistant-custom-component
           path: package/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
+        id: package
+        continue-on-error: true
         with:
-          name: ManagerRifiuti-${{ matrix.artifact }}
+          if-no-files-found: error
+          name: ManagerRifiuti-${{ env.ARTIFACT }}
+          path: ${{ runner.os == 'macOS' && 'ManagerRifiuti.zip' || 'dist/*' }}
+      - uses: actions/upload-artifact@v6
+        if: steps.package.outcome == 'failure'
+        with:
+          overwrite: true
+          if-no-files-found: error
+          name: ManagerRifiuti-${{ env.ARTIFACT }}
           path: ${{ runner.os == 'macOS' && 'ManagerRifiuti.zip' || 'dist/*' }}
