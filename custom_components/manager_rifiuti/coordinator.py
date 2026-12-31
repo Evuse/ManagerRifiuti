@@ -31,7 +31,9 @@ class WasteCoordinator:
     async def import_payload(self, payload: dict) -> None:
         valid = []
         year = int(payload["year"])
-        for item in payload.get("collections", []):
+        if not isinstance(payload["collections"], list):
+            raise ValueError("Elenco raccolte non valido")
+        for item in payload["collections"]:
             parsed = date.fromisoformat(item["day"])
             code = str(item["waste"]).upper()
             if parsed.year != year or code not in WASTE_NAMES:

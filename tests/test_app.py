@@ -118,3 +118,67 @@ def test_main_window_exposes_home_assistant_reset_button(qtbot):
 
     assert window.clear_remote.text() == "Azzera Home Assistant"
     assert window.clear_remote.objectName() == "Danger"
+
+
+def test_full_year_upload(qtbot, monkeypatch, tmp_path):
+    import threading
+    from datetime import timedelta
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from PySide6.QtWidgets import QMessageBox
+
+    days = [Collection(date(2027, 1, 1) + timedelta(days=i), "O") for i in range(365)]
+    dialog = ReviewDialog([
+        RecognitionResult(collections=part, detected_year=2027)
+        for part in (days[:181], days[181:])
+    ])
+    qtbot.addWidget(dialog)
+    backup = tmp_path / "2027.json"
+    write_backup(backup, dialog.year.value(), dialog.collections())
+    window = MainWindow()
+    qtbot.addWidget(window)
+    from PySide6.QtWidgets import QFileDialog
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(backup), ""))
+    window.import_backup.click()
+    assert window.edit_calendar.isEnabled()
+    window.webhook.setText("test")
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"count":365}')
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 5
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        window.ha_url.setText(f"http://127.0.0.1:{server.server_port}")
+        # Never enter the native macOS cursor conversion that caused SIGSEGV.
+        import pytest
+        from PySide6.QtWidgets import QApplication
+        monkeypatch.setattr(QApplication, "setOverrideCursor", lambda *_: pytest.fail("Native cursor override"))
+        window.send.click()
+        qtbot.waitUntil(lambda: window.sender_thread is None)
+        thread.join()
+    assert received == [("/api/webhook/test", {
+        "year": 2027, "collections": [day.to_dict() for day in days]
+    })]
+    assert "confermato 365" in window.status.text()
+    assert window.centralWidget().isEnabled()
+
+
+def test_empty_webhook_response_is_not_success(monkeypatch):
+    import httpx
+    import pytest
+
+    from manager_rifiuti.homeassistant import upload
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200))
+    with pytest.raises(ValueError, match="non confermato"):
+        upload("http://localhost", "test", 2027, [Collection(date(2027, 1, 1), "O")])

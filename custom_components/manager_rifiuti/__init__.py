@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from aiohttp import web
 from homeassistant.components import webhook
 from homeassistant.const import CONF_WEBHOOK_ID
 from homeassistant.core import HomeAssistant
@@ -33,8 +34,8 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
         try:
             await coordinator.import_payload(await request.json())
         except (KeyError, TypeError, ValueError) as exc:
-            return webhook.json_response({"ok": False, "error": str(exc)}, status_code=400)
-        return webhook.json_response({"ok": True, "count": len(coordinator.collections)})
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, "count": len(coordinator.collections)})
 
     webhook.async_register(
         hass, DOMAIN, "Importazione calendario", entry.data[CONF_WEBHOOK_ID], handle_webhook

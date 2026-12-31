@@ -6,21 +6,31 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
             artifact: windows-x64
           - os: macos-15-intel
             artifact: macos-intel
-          - os: macos-14
+          - os: macos-15
             artifact: macos-apple-silicon
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install -e ".[build]"
+      - run: pip install -e ".[build,test]"
+      - run: python -m pytest -q
+        env:
+          QT_QPA_PLATFORM: offscreen
       - run: pyinstaller manager-rifiuti.spec --clean --noconfirm
+      - name: Verifica avvio e OCR e conserva i permessi del bundle Mac
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          dist/ManagerRifiuti.app/Contents/MacOS/ManagerRifiuti --smoke-test
+          ditto -c -k --sequesterRsrc --keepParent dist/ManagerRifiuti.app ManagerRifiuti.zip
       - name: Prepara custom integration
         if: matrix.artifact == 'windows-x64'
         shell: bash
@@ -35,4 +45,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ManagerRifiuti-${{ matrix.artifact }}
-          path: dist/*
+          path: ${{ runner.os == 'macOS' && 'ManagerRifiuti.zip' || 'dist/*' }}
