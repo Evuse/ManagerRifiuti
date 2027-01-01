@@ -88,6 +88,19 @@ class UploadWorker(QThread):
             self.error = str(exc)
 
 
+def validate_pages(results: list[RecognitionResult]) -> None:
+    if len(results) != 2:
+        return
+    if len({r.detected_year for r in results if r.detected_year}) > 1:
+        raise ValueError("Le due immagini indicano anni diversi. Controlla i file selezionati.")
+    periods = {frozenset(c.day.month for c in r.collections) for r in results}
+    if periods != {frozenset(range(1, 7)), frozenset(range(7, 13))}:
+        raise ValueError(
+            "Anno incompleto. Servono un foglio gennaio–giugno e uno luglio–dicembre. "
+            "Controlla le immagini oppure usa Importa backup JSON. Nessun dato inviato."
+        )
+
+
 class RecognitionWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
@@ -99,7 +112,10 @@ class RecognitionWorker(QThread):
     def run(self) -> None:
         try:
             recognizer = CalendarRecognizer()
-            self.completed.emit([recognizer.recognize(path) for path in self.paths])
+            results = [recognizer.recognize(path) for path in self.paths]
+            validate_pages(results)
+            self.completed.emit(sorted(results, key=lambda r: min(c.day for c in r.collections)
+                                       if r.collections else date.max))
         except Exception as exc:  # noqa: BLE001 - thread boundary, display error in GUI
             self.failed.emit(str(exc))
 
@@ -311,6 +327,9 @@ class ReviewDialog(QDialog):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(lambda _item: self.update_count())
+        months = {c.day.month for result in results for c in result.collections}
+        self.coverage = QLabel(f"{len(months)} mesi su 12 • {len(results)} fogli" if len(results) > 1
+                               else f"{len(months)} mesi su 12")
         seen = set()
         for result in results:
             for collection in result.collections:
@@ -342,6 +361,7 @@ class ReviewDialog(QDialog):
         )
         if warning_text:
             warning = QLabel(warning_text)
+            warning.setWordWrap(True)
             warning.setStyleSheet("color: #d97928")
             layout.addWidget(warning)
         top = QHBoxLayout()
@@ -352,14 +372,58 @@ class ReviewDialog(QDialog):
         layout.addLayout(top)
         layout.addWidget(self.confirm_months)
         layout.addWidget(waste_group)
+        layout.addWidget(self.coverage)
         layout.addWidget(self.count)
         layout.addWidget(self.table, 1)
         row = QHBoxLayout()
         row.addWidget(add)
         row.addWidget(remove)
+        compare = QPushButton("Confronta con JSON")
+        compare.clicked.connect(self.compare_json)
+        row.addWidget(compare)
         row.addStretch()
         layout.addLayout(row)
         layout.addWidget(buttons)
+
+    def compare_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Calendario di riferimento", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            year, reference = read_backup(Path(path))
+            if year != self.year.value() or not reference:
+                raise ValueError("Scegli un calendario dello stesso anno con almeno una raccolta.")
+            current = set(self.collections())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Confronto non disponibile", str(exc))
+            return
+        missing, extra = set(reference) - current, current - set(reference)
+        if not missing and not extra:
+            QMessageBox.information(self, "Confronto completato",
+                                    f"Tutte le {len(reference)} raccolte coincidono per data e tipo.")
+            return
+        differences = [f"{c.day:%d/%m}  {WASTE_NAMES[c.waste]}  ({label})"
+                       for group, label in ((extra, "in più"), (missing, "mancante"))
+                       for c in sorted(group)]
+        box = QMessageBox(self)
+        box.setWindowTitle("Confronto delle raccolte")
+        box.setText(f"Raccolte in più: {len(extra)}. Mancanti: {len(missing)}.")
+        box.setDetailedText("\n".join(differences))
+        box.setInformativeText("Usare tutte le raccolte del JSON al posto della selezione? "
+                               "Home Assistant non verrà modificato.")
+        use = box.addButton("Usa calendario JSON", QMessageBox.AcceptRole)
+        cancel = box.addButton("Mantieni selezione", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() == use:
+            self.table.setRowCount(0)
+            for checkbox in self.waste_checks.values():
+                checkbox.setChecked(True)
+            for c in reference:
+                self.add_row(c.day.month, c.day.day, c.waste)
+            self.confirm.setChecked(False)
+            self.coverage.setText(f"JSON • {len({c.day.month for c in reference})} mesi su 12")
+            self.update_count()
 
     def add_row(self, month: int, day: int, waste: str) -> None:
         row = self.table.rowCount()
@@ -464,7 +528,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings()
-        self.setWindowTitle("Manager Rifiuti")
+        self.setWindowTitle("Manager Rifiuti • 0.3.2")
         self.setMinimumSize(820, 650)
         self.resize(1040, 760)
         self.paths: list[str] = []
@@ -608,8 +672,13 @@ class MainWindow(QMainWindow):
 
     def set_files(self, paths: list[str]) -> None:
         valid = [path for path in paths if Path(path).suffix.lower() in IMAGE_SUFFIXES]
+        if len(valid) == 1 and self.paths:
+            if valid[0] in self.paths:
+                self.status.setText("Immagine già presente. Scegli il foglio dell’altro semestre.")
+                return
+            valid = [*self.paths, *valid]
         if len(valid) > 2:
-            QMessageBox.warning(self, "Troppi file", "Seleziona al massimo due immagini.")
+            QMessageBox.warning(self, "Troppi file", "Usa Azzera selezione prima di scegliere altre immagini.")
             return
         if not valid:
             return
@@ -621,7 +690,8 @@ class MainWindow(QMainWindow):
         self.year_metric.value.setText("—")
         self.analyze.setEnabled(True)
         self.send.setEnabled(False)
-        self.status.setText("Immagini caricate. Puoi avviare l'analisi.")
+        self.status.setText("Due immagini caricate. Puoi avviare l’analisi." if len(valid) == 2
+                            else "Una sola immagine. Aggiungi il secondo semestre per l’intero anno.")
 
     def reset_session(self) -> None:
         self.edit_calendar.setEnabled(False)
@@ -680,7 +750,7 @@ class MainWindow(QMainWindow):
 
     def review(self, results: list[RecognitionResult]) -> None:
         self.progress.setVisible(False)
-        self.analyze.setEnabled(True)
+        self.analyze.setEnabled(bool(self.paths))
         dialog = ReviewDialog(results, self)
         if dialog.exec() != QDialog.Accepted:
             self.status.setText("Revisione annullata: nessun dato è stato modificato.")

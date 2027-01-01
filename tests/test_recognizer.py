@@ -62,7 +62,8 @@ def test_recognizer_reads_each_calendar_cell_and_keeps_all_codes(tmp_path, monke
         calls.append(image.shape)
         names = ["luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
         words = [(name, box(column * 200 + 100, 0)) for column, name in enumerate(names)]
-        words.append(("O I T S V M P C S", box(100, 19)))
+        words.append(("O I T S V M S C", box(100, 19)))
+        words.append(("O P", box(300, 19)))
         return words
 
     monkeypatch.setattr(recognizer, "_text", fake_text)
@@ -71,8 +72,8 @@ def test_recognizer_reads_each_calendar_cell_and_keeps_all_codes(tmp_path, monke
 
     assert len(calls) == 1
     assert {(item.day, item.waste) for item in result.collections} == {
-        (date(2026, 7, 1), code) for code in ("O", "I", "TS", "V", "M", "P", "C", "S")
-    }
+        (date(2026, 7, 1), code) for code in ("O", "I", "TS", "V", "M", "C", "S")
+    } | {(date(2026, 8, 1), code) for code in ("O", "P")}
 
 
 def test_visual_icon_colours_distinguish_requested_and_commercial_types():
@@ -115,9 +116,11 @@ def test_split_day_and_weekday_boxes_define_the_icon_margin():
     assert abs(label_edge[0] - 495) < 1
 
 
-def test_plastic_text_recovers_the_complete_organico_plastica_pair():
+def test_plastic_requires_an_organico_pair():
     assert _combine_cell_tokens("P", set()) == set()
-    assert _combine_cell_tokens("P", {"P"}) == {"O", "P"}
+    assert _combine_cell_tokens("P", {"P"}) == set()
+    assert _combine_cell_tokens("P", {"O", "P"}) == {"O", "P"}
+    assert _combine_cell_tokens("V P", None) == {"V"}
 
 
 def test_ocr_cannot_add_plastic_to_domestic_waste():
@@ -143,6 +146,18 @@ def test_printed_calendar_ignores_commercial_symbols_and_next_january(tmp_path):
              (1, 5, "V MC"), (1, 2, "CC"), (4, 29, "O P CC")]),
         (7, [(12, 23, "O P CC"), (12, 30, "O C CC"), (13, 3, "O TS factory")]),
     ]:
+        import calendar
+
+        from manager_rifiuti.recognizer import MONTHS
+
+        def labels(crops, first=1 if n == 6 else 7):
+            if len(crops) == 1:
+                return ["2027"]
+            if len(crops) == 6:
+                return list(MONTHS)[first-1:first+5]
+            return [str(d) for m in range(first, first+6)
+                    for d in range(1, calendar.monthrange(2027, m)[1]+1)]
+        reader._read_lines = labels
         page = np.full((1296, 963, 3), 255, np.uint8)
         starts = [round(75 + i * 825 / n) for i in range(n)]
         for x in starts:
@@ -162,3 +177,34 @@ def test_printed_calendar_ignores_commercial_symbols_and_next_january(tmp_path):
             cv2.imwrite(str(path), page)
             result = reader.recognize(path, fallback_year=2027)
             assert {(c.day, c.waste) for c in result.collections} == expected
+
+
+def test_cyan_pixels_inside_glass_and_commercial_icon_are_not_plastic():
+    from manager_rifiuti.ecocalendario import printed_symbols
+
+    cell = np.full((26, 80, 3), 255, np.uint8)
+    cell[4:22, 6:23] = (175, 111, 70)
+    cell[4:22, 23:40] = (160, 124, 24)
+    cell[8:17, 26:36] = (236, 223, 178)
+    assert printed_symbols(cell) == {"V"}
+
+
+def test_wrong_day_numbers_stop_import():
+    import pytest
+
+    from manager_rifiuti.ecocalendario import read_print
+
+    image = np.full((1200, 170, 3), 255, np.uint8)
+    layout = ([(5, 15, 120, 27)], 27)
+    with pytest.raises(ValueError, match="Giorni"):
+        list(read_print(image, layout, 2027, [1], lambda crops: ["4"] * len(crops)))
+
+
+def test_six_headers_can_be_second_semester():
+    from manager_rifiuti.ecocalendario import read_months
+    from manager_rifiuti.recognizer import MONTHS
+
+    image = np.zeros((10, 60, 3), np.uint8)
+    rects = [(10*i, 0, 10, 10) for i in range(6)]
+    labels = ["Luglio", "Agosto", "Settembre", "", "Novembre", "Dicembre"]
+    assert read_months(image, rects, lambda crops: labels, MONTHS) == list(range(7, 13))

@@ -182,3 +182,50 @@ def test_empty_webhook_response_is_not_success(monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200))
     with pytest.raises(ValueError, match="non confermato"):
         upload("http://localhost", "test", 2027, [Collection(date(2027, 1, 1), "O")])
+
+
+def test_separate_file_selections_keep_both_pages(qtbot):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.set_files(["prima.png"])
+    window.set_files(["seconda.jpg"])
+    assert window.paths == ["prima.png", "seconda.jpg"]
+    assert window.images_metric.value.text() == "2"
+
+
+def test_validate_semesters():
+    import pytest
+
+    from manager_rifiuti.app import validate_pages
+
+    pages = [RecognitionResult(
+        collections=[Collection(date(2027, month, 1), "O") for month in range(first, first+6)],
+        detected_year=2027,
+    ) for first in (1, 7)]
+    validate_pages(pages[::-1])
+    with pytest.raises(ValueError, match="incompleto"):
+        validate_pages([pages[0], pages[0]])
+    pages[1].collections.pop()
+    with pytest.raises(ValueError, match="incompleto"):
+        validate_pages(pages)
+
+
+def test_same_total_different_day_can_be_corrected(qtbot, monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    dialog = make_dialog(qtbot)
+    backup = tmp_path / "calendar.json"
+    reference = [Collection(date(2026, 7, 2), "O"), Collection(date(2026, 7, 7), "P")]
+    write_backup(backup, 2026, reference)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(backup), ""))
+
+    def accept(box):
+        assert "Raccolte in più: 1. Mancanti: 1." in box.text()
+        assert "03/07" in box.detailedText() and "07/07" in box.detailedText()
+        for button in box.buttons():
+            if button.text() == "Usa calendario JSON":
+                button.click()
+
+    monkeypatch.setattr(QMessageBox, "exec", accept)
+    dialog.compare_json()
+    assert dialog.collections() == reference

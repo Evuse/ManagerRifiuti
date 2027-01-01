@@ -29,6 +29,7 @@ if platform.system() == "Darwin":
     app = BUNDLE(
         collection,
         name="ManagerRifiuti.app",
+        version="0.3.2",
         bundle_identifier="it.managerrifiuti.desktop",
         info_plist={
             "CFBundleDisplayName": "Manager Rifiuti",

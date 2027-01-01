@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .ecocalendario import print_layout, read_print
+from .ecocalendario import print_layout, read_months, read_print
 from .models import Collection
 
 MONTHS = {
@@ -248,11 +248,8 @@ def _combine_cell_tokens(cell_text: str, visual_tokens: set[str] | None) -> set[
     text_tokens = extract_waste_tokens(cell_text)
     tokens = set(text_tokens if visual_tokens is None else visual_tokens)
     # Do not let an OCR P override a visually identified icon group.
-    if "P" in tokens:
-        if tokens & {"I", "TS", "C", "V", "M", "S"} and visual_tokens is not None:
-            tokens.discard("P")
-        elif visual_tokens is not None:
-            tokens.add("O")
+    if "P" in tokens and tokens != {"O", "P"}:
+        tokens.discard("P")
     return tokens
 
 
@@ -469,6 +466,11 @@ class CalendarRecognizer:
         legacy_output, _elapsed = output
         return [(str(item[1]).strip(), item[0]) for item in (legacy_output or [])]
 
+    def _read_lines(self, crops: list[np.ndarray]) -> list[str]:
+        if hasattr(self.ocr, "recognize_txt"):
+            return list(self.ocr.recognize_txt(crops).txts)
+        return ["".join(t for t, _ in self._text(crop)) for crop in crops]
+
     def recognize(self, path: str | Path, fallback_year: int | None = None) -> RecognitionResult:
         image = cv2.imread(str(path))
         if image is None:
@@ -480,51 +482,39 @@ class CalendarRecognizer:
         result = RecognitionResult(preview=image)
         if layout:
             rects, row = layout
-            y = rects[0][1]
-            strip = image[max(0, y - 3):y + round(1.2 * row)]
-            words = self._text(cv2.resize(strip, None, fx=2, fy=2))
-        else:
-            words = self._text(image)
-        all_text = " ".join(text for text, _ in words).lower()
-        years = [year for year in re.findall(r"\b20\d{2}\b", all_text) if int(year) >= 2020]
-        result.detected_year = int(years[0]) if years else fallback_year
-        if layout:
-            if result.detected_year is None:
-                # The year is often stacked as two pairs next to the title.
-                x, y, width, _ = rects[-1]
-                crop = image[max(0, round(y - 6.7 * row)):round(y - 3.5 * row),
-                             round(x + width - 1.9 * row):round(x + width + .2 * row)]
-                if crop.size:
-                    half = crop.shape[0] // 2
-                    crop = np.hstack((crop[:half], crop[half:2 * half]))
-                    if hasattr(getattr(self, "ocr", None), "update_params"):
-                        # The crop is already a single line. RapidOCR persists options
-                        # across calls, so restore detection before the next page.
-                        det, cls = self.ocr.use_det, self.ocr.use_cls
-                        try:
-                            line = self.ocr(crop, use_det=False, use_cls=False)
-                            text = "".join(getattr(line, "txts", None) or ())
-                        finally:
-                            self.ocr.update_params(use_det=det, use_cls=cls)
-                    else:
-                        text = "".join(t for t, _ in self._text(crop))
-                    digits = re.sub(r"\D", "", text)
-                    if re.fullmatch(r"20[2-9]\d", digits):
-                        result.detected_year = int(digits)
-            first = 7 if len(rects) == 7 else 1
-            header_months = [m for m, _, _ in _month_hits(words)]
-            if sum(m >= 7 for m in header_months) >= 4:
-                first = 7
-            result.months = list(range(first, first + 6))
+            result.months = read_months(image, rects, self._read_lines, MONTHS)
+            result.detected_year = fallback_year
+            # The year is stacked at the right of the page title.
+            x, y, width, _ = rects[-1]
+            crop = image[max(0, round(y - 6.7 * row)):max(0, round(y - 3.5 * row)),
+                         round(x + width - 1.9 * row):round(x + width + .2 * row)]
+            half = crop.shape[0] // 2
+            if half and crop.size:
+                line = np.hstack((crop[:half], crop[half:2 * half]))
+                digits = re.sub(r"\D", "", self._read_lines([line])[0])
+                if re.fullmatch(r"20[2-9]\d", digits):
+                    result.detected_year = int(digits)
             year = result.detected_year or datetime.now().astimezone().year
             if not result.detected_year:
                 result.warnings.append("Anno non riconosciuto: controlla l’anno prima di confermare.")
-            for month, day, codes in read_print(image, layout, year, first):
+            inferred = []
+            for month, day, codes, verified in read_print(
+                image, layout, year, result.months, self._read_lines
+            ):
+                if codes and not verified:
+                    inferred.append(f"{day:02}/{month:02}")
                 for code in sorted(codes):
                     result.collections.append(Collection(date(year, month, day), code, 0.95))
+            if inferred:
+                result.warnings.append("Controlla i giorni ricostruiti dalla sequenza: " +
+                                       ", ".join(inferred))
             if not result.collections:
                 raise ValueError("Simboli non leggibili. Usa l’immagine originale a colori.")
             return result
+        words = self._text(image)
+        all_text = " ".join(text for text, _ in words).lower()
+        years = [year for year in re.findall(r"\b20\d{2}\b", all_text) if int(year) >= 2020]
+        result.detected_year = int(years[0]) if years else fallback_year
         month_hits = _complete_semester_hits(_month_hits(words), image.shape[1])
         result.months = [month for month, _x, _y in month_hits]
         if not result.months:

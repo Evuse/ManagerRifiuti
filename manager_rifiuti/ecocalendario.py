@@ -23,6 +23,14 @@ def printed_symbols(cell: np.ndarray) -> set[str]:
         if cv2.countNonZero(mask) >= 0.065 * cell.shape[0] ** 2:
             masks[code] = mask
     tokens = set(masks)
+    # Light pixels around V/MC lettering can match the cyan fill. A P must
+    # occupy a separate hexagon immediately to the right of a brown O.
+    if "P" in tokens:
+        tokens.remove("P")
+        if tokens == {"O"}:
+            offset = np.median(np.nonzero(masks["P"])[1]) - np.median(np.nonzero(masks["O"])[1])
+            if .40 * cell.shape[0] <= offset <= 1.15 * cell.shape[0]:
+                tokens.add("P")
     # The domestic grey I sits BETWEEN brown O and purple TS. The grey
     # factory follows TS and must never be treated as I or as pale blue P.
     if "TS" in tokens and "O" in tokens:
@@ -58,12 +66,53 @@ def print_layout(image: np.ndarray):
     return rects, row
 
 
-def read_print(image, layout, year, first_month):
+def read_months(image, rects, read_lines, names):
+    # The optional seventh column is the following January.
+    headers = [image[y:y+h, x:x+w] for x, y, w, h in rects[:6]]
+    labels = read_lines(headers)
+    known = {}
+    for index, label in enumerate(labels):
+        text = "".join(c for c in label.lower() if c.isalpha())
+        if text in names:
+            known[index] = names[text]
+    starts = {month - i for i, month in known.items()}
+    if len(known) < 3 or len(starts) != 1 or not starts <= {1, 7}:
+        raise ValueError("Mesi non leggibili o fuori ordine. Controlla le intestazioni verdi.")
+    start = starts.pop()
+    return [known.get(i, start + i) for i in range(6)]
+
+
+def read_print(image, layout, year, months, read_lines):
     rects, row = layout
-    # The seventh strip belongs to the next year.
-    for month, (x, y, width, _) in enumerate(rects[:6], first_month):
-        for day in range(1, calendar.monthrange(year, month)[1] + 1):
-            center = y + (day + .64) * row
-            cell = image[round(center - .47 * row):round(center + .47 * row),
-                         round(x + .30 * width):x + width]
-            yield month, day, printed_symbols(cell)
+    crops, rows = [], []
+    for month, (x, y, width, _) in zip(months, rects):
+        for slot in range(1, calendar.monthrange(year, month)[1] + 1):
+            center = y + (slot + .64) * row
+            top = round(center - .36 * row)
+            label = image[top:round(center + .40 * row), x:round(x + .76 * row)]
+            digits = np.where(label.max(axis=2) < 156, 0, 255).astype(np.uint8)
+            # Locate the actual baseline, including on the pink holiday rows.
+            ink = np.nonzero(digits == 0)[0]
+            if len(ink):
+                center = top + (float(ink.min()) + float(ink.max())) / 2
+            pad = max(1, round(.10 * row))
+            digits = cv2.copyMakeBorder(digits, 1, 1, pad, pad, cv2.BORDER_CONSTANT, value=255)
+            crops.append(cv2.cvtColor(digits, cv2.COLOR_GRAY2BGR))
+            rows.append((month, slot, center, x, width))
+    labels = read_lines(crops)
+    if len(labels) != len(rows):
+        raise ValueError("Lettura dei giorni incompleta. Controlla il foglio.")
+    # Use the printed day when it agrees with the sequence. Recover isolated
+    # OCR misses only in columns with anchors throughout the entire month.
+    anchors = {month: set() for month in months}
+    for (month, slot, *_), text in zip(rows, labels):
+        if text.strip().lstrip("0") == str(slot):
+            anchors[month].add(slot)
+    for month, days in anchors.items():
+        if len(days) < 10 or min(days) > 9 or max(days) < 22:
+            raise ValueError(f"Giorni non leggibili nel mese {month}. Controlla la qualità del foglio.")
+    for (month, slot, center, x, width), text in zip(rows, labels):
+        day = int(text) if slot in anchors[month] else slot
+        cell = image[round(center - .47 * row):round(center + .47 * row),
+                     round(x + .30 * width):x + width]
+        yield month, day, printed_symbols(cell), slot in anchors[month]
