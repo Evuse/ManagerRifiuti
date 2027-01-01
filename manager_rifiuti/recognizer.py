@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .ecocalendario import print_layout, read_print
 from .models import Collection
 
 MONTHS = {
@@ -229,7 +230,7 @@ def _visual_waste_tokens(cell: np.ndarray) -> set[str] | None:
 
     # The very pale plastic symbol may not touch the darker O component after
     # thresholding. Its cyan fill remains unambiguous inside an O-led cell.
-    if "O" in tokens and "C" not in tokens:
+    if tokens == {"O"}:
         plastic = (
             (_hue >= 75)
             & (_hue <= 130)
@@ -246,10 +247,12 @@ def _visual_waste_tokens(cell: np.ndarray) -> set[str] | None:
 def _combine_cell_tokens(cell_text: str, visual_tokens: set[str] | None) -> set[str]:
     text_tokens = extract_waste_tokens(cell_text)
     tokens = set(text_tokens if visual_tokens is None else visual_tokens)
-    # On this calendar P is always the pale second icon of the O+P pair. The
-    # detector sees P consistently even when shadows hide the adjacent brown O.
-    if "P" in text_tokens or "P" in tokens:
-        tokens.update(("O", "P"))
+    # Do not let an OCR P override a visually identified icon group.
+    if "P" in tokens:
+        if tokens & {"I", "TS", "C", "V", "M", "S"} and visual_tokens is not None:
+            tokens.discard("P")
+        elif visual_tokens is not None:
+            tokens.add("O")
     return tokens
 
 
@@ -275,6 +278,8 @@ def _complete_semester_hits(
     hits: list[tuple[int, float, float]], width: int
 ) -> list[tuple[int, float, float]]:
     """Reconstruct a clipped semester header from at least four visible months."""
+    if len(hits) >= 5 and hits[-1][0] == 1 and all(m >= 7 for m, _, _ in hits[:-1]):
+        hits = hits[:-1]
     if len(hits) < 4:
         return hits
     detected = {month for month, _x, _y in hits}
@@ -468,12 +473,58 @@ class CalendarRecognizer:
         image = cv2.imread(str(path))
         if image is None:
             raise ValueError(f"Impossibile leggere l'immagine: {path}")
-        image = rectify(image)
+        layout = print_layout(image)
+        if layout is None:
+            image = rectify(image)
+            layout = print_layout(image)
         result = RecognitionResult(preview=image)
-        words = self._text(image)
+        if layout:
+            rects, row = layout
+            y = rects[0][1]
+            strip = image[max(0, y - 3):y + round(1.2 * row)]
+            words = self._text(cv2.resize(strip, None, fx=2, fy=2))
+        else:
+            words = self._text(image)
         all_text = " ".join(text for text, _ in words).lower()
         years = [year for year in re.findall(r"\b20\d{2}\b", all_text) if int(year) >= 2020]
         result.detected_year = int(years[0]) if years else fallback_year
+        if layout:
+            if result.detected_year is None:
+                # The year is often stacked as two pairs next to the title.
+                x, y, width, _ = rects[-1]
+                crop = image[max(0, round(y - 6.7 * row)):round(y - 3.5 * row),
+                             round(x + width - 1.9 * row):round(x + width + .2 * row)]
+                if crop.size:
+                    half = crop.shape[0] // 2
+                    crop = np.hstack((crop[:half], crop[half:2 * half]))
+                    if hasattr(getattr(self, "ocr", None), "update_params"):
+                        # The crop is already a single line. RapidOCR persists options
+                        # across calls, so restore detection before the next page.
+                        det, cls = self.ocr.use_det, self.ocr.use_cls
+                        try:
+                            line = self.ocr(crop, use_det=False, use_cls=False)
+                            text = "".join(getattr(line, "txts", None) or ())
+                        finally:
+                            self.ocr.update_params(use_det=det, use_cls=cls)
+                    else:
+                        text = "".join(t for t, _ in self._text(crop))
+                    digits = re.sub(r"\D", "", text)
+                    if re.fullmatch(r"20[2-9]\d", digits):
+                        result.detected_year = int(digits)
+            first = 7 if len(rects) == 7 else 1
+            header_months = [m for m, _, _ in _month_hits(words)]
+            if sum(m >= 7 for m in header_months) >= 4:
+                first = 7
+            result.months = list(range(first, first + 6))
+            year = result.detected_year or datetime.now().astimezone().year
+            if not result.detected_year:
+                result.warnings.append("Anno non riconosciuto: controlla l’anno prima di confermare.")
+            for month, day, codes in read_print(image, layout, year, first):
+                for code in sorted(codes):
+                    result.collections.append(Collection(date(year, month, day), code, 0.95))
+            if not result.collections:
+                raise ValueError("Simboli non leggibili. Usa l’immagine originale a colori.")
+            return result
         month_hits = _complete_semester_hits(_month_hits(words), image.shape[1])
         result.months = [month for month, _x, _y in month_hits]
         if not result.months:

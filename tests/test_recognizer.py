@@ -116,5 +116,49 @@ def test_split_day_and_weekday_boxes_define_the_icon_margin():
 
 
 def test_plastic_text_recovers_the_complete_organico_plastica_pair():
-    assert _combine_cell_tokens("P", set()) == {"O", "P"}
+    assert _combine_cell_tokens("P", set()) == set()
     assert _combine_cell_tokens("P", {"P"}) == {"O", "P"}
+
+
+def test_ocr_cannot_add_plastic_to_domestic_waste():
+    assert _combine_cell_tokens("P", {"O", "TS"}) == {"O", "TS"}
+    assert _combine_cell_tokens("P", {"O", "I", "TS", "P"}) == {"O", "I", "TS"}
+    assert _combine_cell_tokens("P", {"O", "C"}) == {"O", "C"}
+
+
+def test_trailing_january_is_not_part_of_second_semester():
+    hits = [(m, i * 120, 10) for i, m in enumerate([7, 8, 9, 10, 11, 12, 1])]
+    assert [m for m, _, _ in _complete_semester_hits(hits, 963)] == list(range(7, 13))
+
+
+def test_printed_calendar_ignores_commercial_symbols_and_next_january(tmp_path):
+    colors = {
+        "O": "976e42", "I": "767b77", "TS": "35244e", "factory": "767b77",
+        "P": "b1deeb", "C": "f7ac29", "CC": "ffe2a0", "V": "4872ad", "MC": "187ca0",
+    }
+    reader = CalendarRecognizer.__new__(CalendarRecognizer)
+    reader._text = lambda image: []
+    for n, rows in [
+        (6, [(1, 4, "O TS factory"), (1, 7, "O P"), (1, 11, "O I TS factory"),
+             (1, 5, "V MC"), (1, 2, "CC"), (4, 29, "O P CC")]),
+        (7, [(12, 23, "O P CC"), (12, 30, "O C CC"), (13, 3, "O TS factory")]),
+    ]:
+        page = np.full((1296, 963, 3), 255, np.uint8)
+        starts = [round(75 + i * 825 / n) for i in range(n)]
+        for x in starts:
+            page[221:248, x:x + round(760 / n)] = (64, 183, 114)
+        expected = set()
+        for month, day, icons in rows:
+            x = starts[month - (1 if n == 6 else 7)]
+            y = round(265.5 + 27.2 * (day - 1))
+            for j, code in enumerate(icons.split()):
+                point = (x + 51 + 19 * j, y)
+                cv2.circle(page, point, 9, tuple(bytes.fromhex(colors[code])[::-1]), -1)
+                cv2.circle(page, point, 9, (0, 0, 255), 1)
+                if month <= 12 and code not in {"factory", "CC", "MC"}:
+                    expected.add((date(2027, month, day), code))
+        for extension in ("png", "jpg"):
+            path = tmp_path / f"calendar.{extension}"
+            cv2.imwrite(str(path), page)
+            result = reader.recognize(path, fallback_year=2027)
+            assert {(c.day, c.waste) for c in result.collections} == expected
