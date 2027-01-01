@@ -208,3 +208,33 @@ def test_six_headers_can_be_second_semester():
     rects = [(10*i, 0, 10, 10) for i in range(6)]
     labels = ["Luglio", "Agosto", "Settembre", "", "Novembre", "Dicembre"]
     assert read_months(image, rects, lambda crops: labels, MONTHS) == list(range(7, 13))
+
+
+def test_metal_shades_with_red_border_and_white_letter():
+    from manager_rifiuti.ecocalendario import printed_symbols
+
+    for bgr in [(216, 165, 19), (248, 180, 0), (198, 140, 62), (238, 195, 59)]:
+        for x in (13, 19):
+            cell = np.full((26, 78, 3), 255, np.uint8)
+            cv2.circle(cell, (x, 13), 10, (0, 0, 255), -1)
+            cv2.circle(cell, (x, 13), 9, bgr, -1)
+            cv2.putText(cell, "M", (x-5, 17), 0, .4, (255, 255, 255), 2)
+            assert printed_symbols(cell) == {"M"}
+
+
+def test_metal_legend_and_commercial_exclusion():
+    from manager_rifiuti.ecocalendario import metal_ink, printed_symbols
+
+    image = np.full((1296, 963, 3), 255, np.uint8)
+    layout = ([(75, 221, 126, 27)], 27.2)
+    assert metal_ink(image, layout) is None
+    shade = (151, 110, 31)
+    cv2.circle(image, (385, 1144), 10, shade, -1)
+    ink = metal_ink(image, layout)
+    assert ink is not None
+    cell = np.full((26, 78, 3), 255, np.uint8)
+    cv2.circle(cell, (13, 13), 9, shade, -1)
+    assert printed_symbols(cell, ink) == {"M"}
+    cv2.circle(cell, (13, 13), 9, (175, 111, 70), -1)
+    cv2.circle(cell, (32, 13), 9, shade, -1)
+    assert printed_symbols(cell, ink) == {"V"}

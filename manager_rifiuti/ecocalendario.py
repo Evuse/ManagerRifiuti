@@ -7,12 +7,48 @@ import numpy as np
 # RGB fills. MC, CC and the grey factory are commercial services.
 FILLS = {
     "O": (151, 110, 66), "TS": (55, 37, 83), "V": (70, 111, 175),
-    "M": (19, 165, 216), "P": (178, 223, 236), "C": (249, 171, 43),
+    "P": (178, 223, 236), "C": (249, 171, 43),
     "S": (131, 193, 62),
 }
 
 
-def printed_symbols(cell: np.ndarray) -> set[str]:
+def metal_ink(image, layout):
+    """Sample the M swatch in the sixth legend box on a full COVEVAR sheet."""
+    rects, row = layout
+    left, top, _, _ = rects[0]
+    x = round(left + 11.4 * row)
+    y = round(top + 33.94 * row)
+    radius = round(.36 * row)
+    if y + radius >= image.shape[0] or x + radius >= image.shape[1]:
+        return None
+    patch = image[y-radius:y+radius, x-radius:x+radius]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (84, 95, 120), (109, 255, 255))
+    if cv2.countNonZero(mask) < .15 * mask.size:
+        return None
+    return np.median(hsv[mask > 0], axis=0)
+
+
+def has_domestic_metal(cell, ink):
+    """M is a single saturated cyan hexagon. MC follows V, P follows O."""
+    hsv = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (87, 118, 166), (105, 255, 255))
+    if ink is not None:
+        hue, sat, value = map(int, ink)
+        matched = cv2.inRange(hsv, (hue-5, max(95, sat-55), value-35),
+                              (min(109, hue+5), 255, 255))
+        mask = cv2.bitwise_or(mask, matched)
+    height = cell.shape[0]
+    ys, xs = np.nonzero(mask)
+    if len(xs) < .055 * height ** 2:
+        return False
+    # The first icon sits slightly farther right on seven-column pages.
+    # Check its span so thin coloured outlines cannot trigger a reading.
+    return (np.median(xs) < .99 * height and np.ptp(xs) >= .31 * height
+            and np.ptp(ys) >= .32 * height)
+
+
+def printed_symbols(cell: np.ndarray, ink=None) -> set[str]:
     """The input is one row, starting after the weekday and ending at the gutter."""
     rgb = cv2.cvtColor(cell, cv2.COLOR_BGR2RGB)
     # Require a patch of solid colour, not just lettering or a red outline.
@@ -23,6 +59,8 @@ def printed_symbols(cell: np.ndarray) -> set[str]:
         if cv2.countNonZero(mask) >= 0.065 * cell.shape[0] ** 2:
             masks[code] = mask
     tokens = set(masks)
+    if tokens <= {"P", "V"} and has_domestic_metal(cell, ink):
+        return {"M"}
     # Light pixels around V/MC lettering can match the cyan fill. A P must
     # occupy a separate hexagon immediately to the right of a brown O.
     if "P" in tokens:
@@ -84,6 +122,7 @@ def read_months(image, rects, read_lines, names):
 
 def read_print(image, layout, year, months, read_lines):
     rects, row = layout
+    legend_ink = metal_ink(image, layout)
     crops, rows = [], []
     for month, (x, y, width, _) in zip(months, rects):
         for slot in range(1, calendar.monthrange(year, month)[1] + 1):
@@ -115,4 +154,4 @@ def read_print(image, layout, year, months, read_lines):
         day = int(text) if slot in anchors[month] else slot
         cell = image[round(center - .47 * row):round(center + .47 * row),
                      round(x + .30 * width):x + width]
-        yield month, day, printed_symbols(cell), slot in anchors[month]
+        yield month, day, printed_symbols(cell, legend_ink), slot in anchors[month]

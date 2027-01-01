@@ -229,3 +229,14 @@ def test_same_total_different_day_can_be_corrected(qtbot, monkeypatch, tmp_path)
     monkeypatch.setattr(QMessageBox, "exec", accept)
     dialog.compare_json()
     assert dialog.collections() == reference
+
+
+def test_review_shows_missing_metals_warning(qtbot):
+    from PySide6.QtWidgets import QLabel
+
+    pages = [RecognitionResult(collections=[Collection(date(2027, m, 1), "O")])
+             for m in (1, 7)]
+    dialog = ReviewDialog(pages)
+    qtbot.addWidget(dialog)
+    assert "Metalli rilevati: 0" in dialog.coverage.text()
+    assert any("Nessuna raccolta di metalli" in w.text() for w in dialog.findChildren(QLabel))

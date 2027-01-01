@@ -328,8 +328,14 @@ class ReviewDialog(QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(lambda _item: self.update_count())
         months = {c.day.month for result in results for c in result.collections}
-        self.coverage = QLabel(f"{len(months)} mesi su 12 • {len(results)} fogli" if len(results) > 1
-                               else f"{len(months)} mesi su 12")
+        coverage = f"{len(months)} mesi su 12"
+        warnings = [warning for result in results for warning in result.warnings]
+        if len(results) == 2:
+            metal_count = sum(c.waste == "M" for result in results for c in result.collections)
+            coverage += f" • 2 fogli • Metalli rilevati: {metal_count}"
+            if not metal_count:
+                warnings.append("Nessuna raccolta di metalli rilevata. Controlla i simboli M.")
+        self.coverage = QLabel(coverage)
         seen = set()
         for result in results:
             for collection in result.collections:
@@ -349,7 +355,7 @@ class ReviewDialog(QDialog):
         buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
-        warning_text = "\n".join(warning for result in results for warning in result.warnings)
+        warning_text = "\n".join(warnings)
         layout = QVBoxLayout(self)
         heading = QLabel("Verifica il risultato prima dell'importazione")
         heading.setObjectName("HeroTitle")
@@ -528,7 +534,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings()
-        self.setWindowTitle("Manager Rifiuti • 0.3.2")
+        self.setWindowTitle("Manager Rifiuti • 0.3.3")
         self.setMinimumSize(820, 650)
         self.resize(1040, 760)
         self.paths: list[str] = []
