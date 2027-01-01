@@ -30,7 +30,7 @@ La soluzione contiene **due elementi distinti**:
 4. In fondo alla pagina, in **Artifacts**, scarica:
    - `ManagerRifiuti-macos-intel`;
    - `HomeAssistant-custom-component`.
-5. Fai doppio clic sui due ZIP nella cartella `Download`.
+5. Estrai i due ZIP e apri anche `ManagerRifiuti.zip` al loro interno se presente.
 
 Gli artifact di GitHub possono scadere. Se non sono presenti, il proprietario
 del repository deve aprire **Actions → Build portatile → Run workflow** e
@@ -212,7 +212,14 @@ accuratezza assoluta in presenza di sfocatura, prospettiva o riflessi.
 
 ## 12. Creare un backup e importare
 
-1. Dall'app scegli **File → Esporta backup JSON…** e conserva il file.
+Se l’app si è chiusa durante un invio, controlla prima il calendario in Home Assistant.
+La versione precedente dell’integrazione poteva salvare i dati senza confermarli.
+Aggiorna anche la cartella dell’integrazione e riavvia Home Assistant.
+Per recuperare il lavoro scegli **Apri cartella backup**, poi **Importa backup JSON**
+e seleziona il file dell’anno corretto. Controlla il numero di raccolte.
+Il collegamento è diretto, senza proxy di sistema.
+
+1. Dall'app scegli **File → Esporta un altro backup JSON…** e conserva il file.
 2. Premi **Invia il calendario a Home Assistant**.
 3. Attendi il messaggio **Importazione completata**.
 

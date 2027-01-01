@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .ecocalendario import print_layout, read_months, read_print
 from .models import Collection
 
 MONTHS = {
@@ -229,7 +230,7 @@ def _visual_waste_tokens(cell: np.ndarray) -> set[str] | None:
 
     # The very pale plastic symbol may not touch the darker O component after
     # thresholding. Its cyan fill remains unambiguous inside an O-led cell.
-    if "O" in tokens and "C" not in tokens:
+    if tokens == {"O"}:
         plastic = (
             (_hue >= 75)
             & (_hue <= 130)
@@ -246,10 +247,9 @@ def _visual_waste_tokens(cell: np.ndarray) -> set[str] | None:
 def _combine_cell_tokens(cell_text: str, visual_tokens: set[str] | None) -> set[str]:
     text_tokens = extract_waste_tokens(cell_text)
     tokens = set(text_tokens if visual_tokens is None else visual_tokens)
-    # On this calendar P is always the pale second icon of the O+P pair. The
-    # detector sees P consistently even when shadows hide the adjacent brown O.
-    if "P" in text_tokens or "P" in tokens:
-        tokens.update(("O", "P"))
+    # Do not let an OCR P override a visually identified icon group.
+    if "P" in tokens and tokens != {"O", "P"}:
+        tokens.discard("P")
     return tokens
 
 
@@ -275,6 +275,8 @@ def _complete_semester_hits(
     hits: list[tuple[int, float, float]], width: int
 ) -> list[tuple[int, float, float]]:
     """Reconstruct a clipped semester header from at least four visible months."""
+    if len(hits) >= 5 and hits[-1][0] == 1 and all(m >= 7 for m, _, _ in hits[:-1]):
+        hits = hits[:-1]
     if len(hits) < 4:
         return hits
     detected = {month for month, _x, _y in hits}
@@ -464,12 +466,51 @@ class CalendarRecognizer:
         legacy_output, _elapsed = output
         return [(str(item[1]).strip(), item[0]) for item in (legacy_output or [])]
 
+    def _read_lines(self, crops: list[np.ndarray]) -> list[str]:
+        if hasattr(self.ocr, "recognize_txt"):
+            return list(self.ocr.recognize_txt(crops).txts)
+        return ["".join(t for t, _ in self._text(crop)) for crop in crops]
+
     def recognize(self, path: str | Path, fallback_year: int | None = None) -> RecognitionResult:
         image = cv2.imread(str(path))
         if image is None:
             raise ValueError(f"Impossibile leggere l'immagine: {path}")
-        image = rectify(image)
+        layout = print_layout(image)
+        if layout is None:
+            image = rectify(image)
+            layout = print_layout(image)
         result = RecognitionResult(preview=image)
+        if layout:
+            rects, row = layout
+            result.months = read_months(image, rects, self._read_lines, MONTHS)
+            result.detected_year = fallback_year
+            # The year is stacked at the right of the page title.
+            x, y, width, _ = rects[-1]
+            crop = image[max(0, round(y - 6.7 * row)):max(0, round(y - 3.5 * row)),
+                         round(x + width - 1.9 * row):round(x + width + .2 * row)]
+            half = crop.shape[0] // 2
+            if half and crop.size:
+                line = np.hstack((crop[:half], crop[half:2 * half]))
+                digits = re.sub(r"\D", "", self._read_lines([line])[0])
+                if re.fullmatch(r"20[2-9]\d", digits):
+                    result.detected_year = int(digits)
+            year = result.detected_year or datetime.now().astimezone().year
+            if not result.detected_year:
+                result.warnings.append("Anno non riconosciuto: controlla l’anno prima di confermare.")
+            inferred = []
+            for month, day, codes, verified in read_print(
+                image, layout, year, result.months, self._read_lines
+            ):
+                if codes and not verified:
+                    inferred.append(f"{day:02}/{month:02}")
+                for code in sorted(codes):
+                    result.collections.append(Collection(date(year, month, day), code, 0.95))
+            if inferred:
+                result.warnings.append("Controlla i giorni ricostruiti dalla sequenza: " +
+                                       ", ".join(inferred))
+            if not result.collections:
+                raise ValueError("Simboli non leggibili. Usa l’immagine originale a colori.")
+            return result
         words = self._text(image)
         all_text = " ".join(text for text, _ in words).lower()
         years = [year for year in re.findall(r"\b20\d{2}\b", all_text) if int(year) >= 2020]

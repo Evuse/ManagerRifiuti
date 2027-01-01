@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from aiohttp.web import json_response
 from homeassistant.components import webhook
 from homeassistant.const import CONF_WEBHOOK_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_time_change
 
+from . import notifications
 from .const import (
     CONF_ENABLED_WASTE,
     CONF_NOTIFY_SERVICES,
@@ -19,7 +21,6 @@ from .const import (
     WASTE_NAMES,
 )
 from .coordinator import WasteCoordinator
-from .notifications import render_notification
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -31,10 +32,13 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
 
     async def handle_webhook(hass, webhook_id, request):
         try:
-            await coordinator.import_payload(await request.json())
+            payload = await request.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("collections"), list):
+                raise TypeError("Elenco raccolte non valido")
+            await coordinator.import_payload(payload)
         except (KeyError, TypeError, ValueError) as exc:
-            return webhook.json_response({"ok": False, "error": str(exc)}, status_code=400)
-        return webhook.json_response({"ok": True, "count": len(coordinator.collections)})
+            return json_response({"ok": False, "error": str(exc)}, status=400)
+        return json_response({"ok": True, "count": len(coordinator.collections)})
 
     webhook.async_register(
         hass, DOMAIN, "Importazione calendario", entry.data[CONF_WEBHOOK_ID], handle_webhook
@@ -51,12 +55,15 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
         for item in items:
             if item["waste"] not in enabled or (not test and coordinator.is_complete(item)):
                 continue
-            title, message, action_title = render_notification(
+            title, message, action_title = notifications.render_notification(
                 options, item["waste"], tomorrow, reminder
             )
-            for service in filter(
-                None, (value.strip() for value in options.get(CONF_NOTIFY_SERVICES, "").splitlines())
-            ):
+            services = options.get(CONF_NOTIFY_SERVICES, "")
+            # Some installations already supply their own notification parser.
+            parser = getattr(notifications, "parse_notify_services", None)
+            targets = parser(services) if parser else str(services).replace(",", "\n").splitlines()
+            for service in targets:
+                service = service.strip()
                 domain, _, name = service.partition(".")
                 if domain != "notify" or not name:
                     continue
@@ -81,8 +88,11 @@ async def async_setup_entry(hass: HomeAssistant, entry) -> bool:
             hour, minute, second = (int(item) for item in value.split(":"))
         except (AttributeError, ValueError):
             return None
+        async def scheduled_notify(now):
+            await notify(now, reminder)
+
         return async_track_time_change(
-            hass, lambda now: notify(now, reminder), hour=hour, minute=minute, second=second
+            hass, scheduled_notify, hour=hour, minute=minute, second=second
         )
 
     unsubscribers = [schedule(entry.options.get(CONF_NOTIFY_TIME, DEFAULT_NOTIFY_TIME))]

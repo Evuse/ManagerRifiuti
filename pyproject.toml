@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manager-rifiuti"
-version = "0.1.0"
+version = "0.3.3"
 description = "Importatore locale del calendario rifiuti per Home Assistant"
 requires-python = ">=3.11"
 dependencies = [
@@ -15,9 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ocr = ["rapidocr>=3.9,<4", "onnxruntime>=1.24,<2"]
-test = ["pytest>=8,<9", "pytest-qt>=4.4,<5", "ruff>=0.6,<1"]
-build = ["pyinstaller>=6.10,<7", "rapidocr>=3.9,<4", "onnxruntime>=1.24,<2"]
+ocr = ["rapidocr>=3.9,<4", "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'", "onnxruntime>=1.24,<2; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
+test = ["aiohttp>=3.9,<4", "pytest>=8,<9", "pytest-qt>=4.4,<5", "ruff>=0.6,<1"]
+build = ["pyinstaller>=6.10,<7", "rapidocr>=3.9,<4", "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'", "onnxruntime>=1.24,<2; sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [project.scripts]
 manager-rifiuti = "manager_rifiuti.app:main"

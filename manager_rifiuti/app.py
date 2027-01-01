@@ -65,10 +65,40 @@ def read_backup(path: Path) -> tuple[int, list[Collection]]:
             waste = str(item["waste"])
             if waste not in WASTE_NAMES:
                 raise ValueError(f"tipologia sconosciuta: {waste}")
-            collections.append(Collection(date.fromisoformat(str(item["day"])), waste))
+            day = date.fromisoformat(str(item["day"]))
+            if day.year != year or not 2020 <= year <= 2100:
+                raise ValueError("Le date non corrispondono all’anno indicato")
+            collections.append(Collection(day, waste))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError(f"Backup non valido: {exc}") from exc
     return year, sorted(set(collections))
+
+
+class UploadWorker(QThread):
+    def __init__(self, url: str, webhook: str, year: int, collections: list[Collection]):
+        super().__init__()
+        self.count = len(collections)
+        self.args = (url, webhook, year, collections.copy())
+        self.error = None
+
+    def run(self) -> None:
+        try:
+            upload(*self.args)
+        except Exception as exc:  # noqa: BLE001 - report worker failures to the GUI
+            self.error = str(exc)
+
+
+def validate_pages(results: list[RecognitionResult]) -> None:
+    if len(results) != 2:
+        return
+    if len({r.detected_year for r in results if r.detected_year}) > 1:
+        raise ValueError("Le due immagini indicano anni diversi. Controlla i file selezionati.")
+    periods = {frozenset(c.day.month for c in r.collections) for r in results}
+    if periods != {frozenset(range(1, 7)), frozenset(range(7, 13))}:
+        raise ValueError(
+            "Anno incompleto. Servono un foglio gennaio–giugno e uno luglio–dicembre. "
+            "Controlla le immagini oppure usa Importa backup JSON. Nessun dato inviato."
+        )
 
 
 class RecognitionWorker(QThread):
@@ -82,7 +112,10 @@ class RecognitionWorker(QThread):
     def run(self) -> None:
         try:
             recognizer = CalendarRecognizer()
-            self.completed.emit([recognizer.recognize(path) for path in self.paths])
+            results = [recognizer.recognize(path) for path in self.paths]
+            validate_pages(results)
+            self.completed.emit(sorted(results, key=lambda r: min(c.day for c in r.collections)
+                                       if r.collections else date.max))
         except Exception as exc:  # noqa: BLE001 - thread boundary, display error in GUI
             self.failed.emit(str(exc))
 
@@ -294,6 +327,15 @@ class ReviewDialog(QDialog):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(lambda _item: self.update_count())
+        months = {c.day.month for result in results for c in result.collections}
+        coverage = f"{len(months)} mesi su 12"
+        warnings = [warning for result in results for warning in result.warnings]
+        if len(results) == 2:
+            metal_count = sum(c.waste == "M" for result in results for c in result.collections)
+            coverage += f" • 2 fogli • Metalli rilevati: {metal_count}"
+            if not metal_count:
+                warnings.append("Nessuna raccolta di metalli rilevata. Controlla i simboli M.")
+        self.coverage = QLabel(coverage)
         seen = set()
         for result in results:
             for collection in result.collections:
@@ -313,7 +355,7 @@ class ReviewDialog(QDialog):
         buttons.button(QDialogButtonBox.Ok).setObjectName("Primary")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
-        warning_text = "\n".join(warning for result in results for warning in result.warnings)
+        warning_text = "\n".join(warnings)
         layout = QVBoxLayout(self)
         heading = QLabel("Verifica il risultato prima dell'importazione")
         heading.setObjectName("HeroTitle")
@@ -325,6 +367,7 @@ class ReviewDialog(QDialog):
         )
         if warning_text:
             warning = QLabel(warning_text)
+            warning.setWordWrap(True)
             warning.setStyleSheet("color: #d97928")
             layout.addWidget(warning)
         top = QHBoxLayout()
@@ -335,14 +378,58 @@ class ReviewDialog(QDialog):
         layout.addLayout(top)
         layout.addWidget(self.confirm_months)
         layout.addWidget(waste_group)
+        layout.addWidget(self.coverage)
         layout.addWidget(self.count)
         layout.addWidget(self.table, 1)
         row = QHBoxLayout()
         row.addWidget(add)
         row.addWidget(remove)
+        compare = QPushButton("Confronta con JSON")
+        compare.clicked.connect(self.compare_json)
+        row.addWidget(compare)
         row.addStretch()
         layout.addLayout(row)
         layout.addWidget(buttons)
+
+    def compare_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Calendario di riferimento", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            year, reference = read_backup(Path(path))
+            if year != self.year.value() or not reference:
+                raise ValueError("Scegli un calendario dello stesso anno con almeno una raccolta.")
+            current = set(self.collections())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Confronto non disponibile", str(exc))
+            return
+        missing, extra = set(reference) - current, current - set(reference)
+        if not missing and not extra:
+            QMessageBox.information(self, "Confronto completato",
+                                    f"Tutte le {len(reference)} raccolte coincidono per data e tipo.")
+            return
+        differences = [f"{c.day:%d/%m}  {WASTE_NAMES[c.waste]}  ({label})"
+                       for group, label in ((extra, "in più"), (missing, "mancante"))
+                       for c in sorted(group)]
+        box = QMessageBox(self)
+        box.setWindowTitle("Confronto delle raccolte")
+        box.setText(f"Raccolte in più: {len(extra)}. Mancanti: {len(missing)}.")
+        box.setDetailedText("\n".join(differences))
+        box.setInformativeText("Usare tutte le raccolte del JSON al posto della selezione? "
+                               "Home Assistant non verrà modificato.")
+        use = box.addButton("Usa calendario JSON", QMessageBox.AcceptRole)
+        cancel = box.addButton("Mantieni selezione", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() == use:
+            self.table.setRowCount(0)
+            for checkbox in self.waste_checks.values():
+                checkbox.setChecked(True)
+            for c in reference:
+                self.add_row(c.day.month, c.day.day, c.waste)
+            self.confirm.setChecked(False)
+            self.coverage.setText(f"JSON • {len({c.day.month for c in reference})} mesi su 12")
+            self.update_count()
 
     def add_row(self, month: int, day: int, waste: str) -> None:
         row = self.table.rowCount()
@@ -447,12 +534,13 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings()
-        self.setWindowTitle("Manager Rifiuti")
+        self.setWindowTitle("Manager Rifiuti • 0.3.3")
         self.setMinimumSize(820, 650)
         self.resize(1040, 760)
         self.paths: list[str] = []
         self.collections: list[Collection] = []
         self.year: int | None = None
+        self.sender_thread: UploadWorker | None = None
         self.worker: RecognitionWorker | None = None
 
         title = QLabel("Il calendario rifiuti, senza fatica")
@@ -474,6 +562,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.status = QLabel("Pronto. Le immagini restano sempre su questo computer.")
         self.status.setObjectName("Status")
+        self.status.setWordWrap(True)
 
         self.images_metric = MetricCard("Immagini", "0")
         self.events_metric = MetricCard("Raccolte", "—")
@@ -483,8 +572,8 @@ class MainWindow(QMainWindow):
         metrics.addWidget(self.events_metric)
         metrics.addWidget(self.year_metric)
 
-        import_backup = QPushButton("Importa backup JSON")
-        import_backup.clicked.connect(self.import_json)
+        self.import_backup = QPushButton("Importa backup JSON")
+        self.import_backup.clicked.connect(self.import_json)
         open_backups = QPushButton("Apri cartella backup")
         open_backups.clicked.connect(self.open_backup_folder)
         self.clear_remote = QPushButton("Azzera Home Assistant")
@@ -498,7 +587,7 @@ class MainWindow(QMainWindow):
         utilities = QGridLayout()
         utilities.setColumnStretch(0, 1)
         utilities.setColumnStretch(1, 1)
-        utilities.addWidget(import_backup, 0, 0)
+        utilities.addWidget(self.import_backup, 0, 0)
         utilities.addWidget(open_backups, 0, 1)
         utilities.addWidget(self.clear_remote, 1, 0)
         utilities.addWidget(customize, 1, 1)
@@ -535,6 +624,15 @@ class MainWindow(QMainWindow):
         self.send.clicked.connect(self.send_calendar)
         connection_layout.addWidget(connection_title)
         connection_layout.addLayout(form)
+        self.edit_calendar = QPushButton("Controlla e modifica raccolte")
+        self.edit_calendar.setEnabled(False)
+        self.edit_calendar.clicked.connect(self.edit_collections)
+        self.open_calendar = QPushButton("Apri calendario Home Assistant")
+        self.open_calendar.clicked.connect(self.show_calendar)
+        calendar_actions = QHBoxLayout()
+        calendar_actions.addWidget(self.edit_calendar)
+        calendar_actions.addWidget(self.open_calendar)
+        connection_layout.addLayout(calendar_actions)
         connection_layout.addWidget(self.send)
 
         actions = QHBoxLayout()
@@ -580,11 +678,17 @@ class MainWindow(QMainWindow):
 
     def set_files(self, paths: list[str]) -> None:
         valid = [path for path in paths if Path(path).suffix.lower() in IMAGE_SUFFIXES]
+        if len(valid) == 1 and self.paths:
+            if valid[0] in self.paths:
+                self.status.setText("Immagine già presente. Scegli il foglio dell’altro semestre.")
+                return
+            valid = [*self.paths, *valid]
         if len(valid) > 2:
-            QMessageBox.warning(self, "Troppi file", "Seleziona al massimo due immagini.")
+            QMessageBox.warning(self, "Troppi file", "Usa Azzera selezione prima di scegliere altre immagini.")
             return
         if not valid:
             return
+        self.reset_session()
         self.paths = valid
         self.files.setText(" • ".join(Path(path).name for path in valid))
         self.images_metric.value.setText(str(len(valid)))
@@ -592,9 +696,12 @@ class MainWindow(QMainWindow):
         self.year_metric.value.setText("—")
         self.analyze.setEnabled(True)
         self.send.setEnabled(False)
-        self.status.setText("Immagini caricate. Puoi avviare l'analisi.")
+        self.status.setText("Due immagini caricate. Puoi avviare l’analisi." if len(valid) == 2
+                            else "Una sola immagine. Aggiungi il secondo semestre per l’intero anno.")
 
     def reset_session(self) -> None:
+        self.edit_calendar.setEnabled(False)
+        self.send.setText("Invia il calendario a Home Assistant")
         self.paths = []
         self.collections = []
         self.year = None
@@ -607,6 +714,13 @@ class MainWindow(QMainWindow):
         self.status.setText("Sessione azzerata. Home Assistant non è stato modificato.")
 
     def start_analysis(self) -> None:
+        if self.worker and self.worker.isRunning():
+            return
+        self.centralWidget().setEnabled(False)
+        self.menuBar().setEnabled(False)
+        self.drop_zone.setEnabled(False)
+        self.clear.setEnabled(False)
+        self.import_backup.setEnabled(False)
         self.progress.setRange(0, 0)
         self.progress.setVisible(True)
         self.analyze.setEnabled(False)
@@ -614,7 +728,25 @@ class MainWindow(QMainWindow):
         self.worker = RecognitionWorker(self.paths)
         self.worker.completed.connect(self.review)
         self.worker.failed.connect(self.failure)
+        self.worker.finished.connect(self.analysis_finished)
         self.worker.start()
+
+    def analysis_finished(self) -> None:
+        self.centralWidget().setEnabled(True)
+        self.menuBar().setEnabled(True)
+        self.drop_zone.setEnabled(True)
+        self.clear.setEnabled(True)
+        self.import_backup.setEnabled(True)
+
+    def closeEvent(self, event) -> None:
+        if self.sender_thread and self.sender_thread.isRunning():
+            event.ignore()
+            return
+        if self.worker and self.worker.isRunning():
+            self.status.setText("Attendi la fine dell’analisi prima di chiudere.")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def failure(self, message: str) -> None:
         self.progress.setVisible(False)
@@ -624,7 +756,7 @@ class MainWindow(QMainWindow):
 
     def review(self, results: list[RecognitionResult]) -> None:
         self.progress.setVisible(False)
-        self.analyze.setEnabled(True)
+        self.analyze.setEnabled(bool(self.paths))
         dialog = ReviewDialog(results, self)
         if dialog.exec() != QDialog.Accepted:
             self.status.setText("Revisione annullata: nessun dato è stato modificato.")
@@ -632,7 +764,8 @@ class MainWindow(QMainWindow):
         self.collections = dialog.collections()
         self.year = dialog.year.value()
         self.send.setText(f"Invia {len(self.collections)} raccolte a Home Assistant")
-        self.send.setEnabled(True)
+        self.send.setEnabled(bool(self.collections))
+        self.edit_calendar.setEnabled(True)
         self.events_metric.value.setText(str(len(self.collections)))
         self.year_metric.value.setText(str(self.year))
         backup = self.create_automatic_backup()
@@ -667,6 +800,8 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Backup non valido", str(exc))
             return
+        self.reset_session()
+        self.edit_calendar.setEnabled(True)
         self.year = year
         self.collections = collections
         self.events_metric.value.setText(str(len(collections)))
@@ -674,6 +809,17 @@ class MainWindow(QMainWindow):
         self.send.setText(f"Invia {len(collections)} raccolte a Home Assistant")
         self.send.setEnabled(bool(collections))
         self.status.setText(f"Backup caricato: {len(collections)} raccolte per il {year}.")
+
+    def edit_collections(self) -> None:
+        self.review([RecognitionResult(collections=self.collections, detected_year=self.year)])
+
+    def show_calendar(self) -> None:
+        url = QUrl(self.ha_url.text().strip().rstrip("/") + "/calendar")
+        if url.scheme() not in ("http", "https") or not url.host() or url.userInfo():
+            QMessageBox.warning(self, "Indirizzo non valido", "Controlla l’indirizzo Home Assistant.")
+            return
+        if not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "Calendario", "Impossibile aprire il browser.")
 
     def open_backup_folder(self) -> None:
         folder = Path(str(self.settings.value("backup/folder", str(default_backup_folder()))))
@@ -701,18 +847,7 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.Yes:
             return
-        try:
-            upload(
-                self.ha_url.text().strip(),
-                webhook,
-                self.year or datetime.now().astimezone().year,
-                [],
-            )
-        except Exception as exc:  # noqa: BLE001 - convert transport errors into GUI feedback
-            QMessageBox.critical(self, "Azzeramento non riuscito", str(exc))
-            return
-        self.status.setText("Calendario di Manager Rifiuti azzerato su Home Assistant.")
-        QMessageBox.information(self, "Calendario azzerato", "Home Assistant ora contiene 0 raccolte.")
+        self.start_upload(webhook, [])
 
     def send_calendar(self) -> None:
         webhook = self.webhook.text().strip()
@@ -721,20 +856,55 @@ class MainWindow(QMainWindow):
                 self, "ID mancante", "Inserisci l'ID importazione di Home Assistant."
             )
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            upload(self.ha_url.text().strip(), webhook, self.year or 0, self.collections)
-        except Exception as exc:  # noqa: BLE001 - convert transport errors into GUI feedback
-            QMessageBox.critical(self, "Invio non riuscito", str(exc))
-        else:
-            self.status.setText(
-                f"Importazione completata: Home Assistant ha ricevuto {len(self.collections)} raccolte."
-            )
-            QMessageBox.information(
-                self, "Importazione completata", "Home Assistant ha ricevuto il calendario."
-            )
-        finally:
-            QApplication.restoreOverrideCursor()
+        if not self.collections:
+            QMessageBox.warning(self, "Calendario vuoto", "Nessuna raccolta da inviare.")
+            return
+        months = len({item.day.month for item in self.collections})
+        if QMessageBox.question(
+            self, "Conferma importazione",
+            f"Inviare {len(self.collections)} raccolte per il {self.year}? "
+            f"Il calendario copre {months} mesi su 12.\n"
+            "L’invio sostituisce le raccolte precedenti e azzera gli stati di esposizione. "
+            "Per importare l’intero anno, analizza insieme i due semestri.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self.start_upload(webhook, self.collections)
+
+    def start_upload(self, webhook: str, items: list[Collection]) -> None:
+        if self.sender_thread is not None:
+            return
+        # On Intel macOS, Qt crashes in QImage::toCGImage when setting the global
+        # wait cursor. Show progress through the status label only.
+        self.sender_thread = UploadWorker(
+            self.ha_url.text().strip(), webhook, self.year or date.today().year, items
+        )
+        self.sender_thread.finished.connect(self.upload_finished)
+        self.centralWidget().setEnabled(False)
+        self.menuBar().setEnabled(False)
+        self.status.setText("Invio in corso… Attendi la conferma di Home Assistant.")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.sender_thread.start()
+
+    def upload_finished(self) -> None:
+        self.centralWidget().setEnabled(True)
+        self.menuBar().setEnabled(True)
+        self.progress.hide()
+        count = self.sender_thread.count
+        error = self.sender_thread.error
+        self.sender_thread = None
+        if error is not None:
+            self.status.setText("Invio non confermato. Le raccolte restano disponibili.")
+            QMessageBox.warning(self, "Invio non confermato", error)
+            return
+        if count == 0:
+            self.status.setText("Home Assistant ha confermato l’azzeramento.")
+            QMessageBox.information(self, "Calendario azzerato", self.status.text())
+            return
+        message = f"Home Assistant ha confermato {count} raccolte per il {self.year}."
+        self.status.setText(message)
+        QMessageBox.information(self, "Importazione completata", message)
 
     def export_json(self) -> None:
         if not self.collections:
@@ -778,5 +948,18 @@ def main() -> int:
         settings.value("appearance/font_size", 14, type=int),
     )
     window = MainWindow()
+    def wait_for_analysis():
+        if window.sender_thread:
+            window.sender_thread.wait()
+        if window.worker:
+            window.worker.wait()
+
+    app.aboutToQuit.connect(wait_for_analysis)
     window.show()
+    if "--smoke-test" in sys.argv:
+        app.processEvents()
+        if CalendarRecognizer().ocr is None:
+            raise RuntimeError("OCR non disponibile")
+        window.close()
+        return 0
     return app.exec()
