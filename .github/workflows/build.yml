@@ -9,6 +9,16 @@ on:
   push:
     tags: ["v*"]
 jobs:
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir package && git archive HEAD custom_components/manager_rifiuti | tar -xf - -C package
+      - uses: actions/upload-artifact@v6
+        with:
+          name: HomeAssistant-custom-component
+          path: package/
+          if-no-files-found: error
   build:
     strategy:
       fail-fast: false
@@ -32,17 +42,6 @@ jobs:
         run: |
           dist/ManagerRifiuti.app/Contents/MacOS/ManagerRifiuti --smoke-test
           ditto -c -k --sequesterRsrc --keepParent dist/ManagerRifiuti.app ManagerRifiuti.zip
-      - name: Prepara custom integration
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir -p package/custom_components
-          cp -R custom_components/manager_rifiuti package/custom_components/
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: HomeAssistant-custom-component
-          path: package/*
       - uses: actions/upload-artifact@v6
         id: package
         continue-on-error: true
